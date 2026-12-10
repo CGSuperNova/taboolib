@@ -40,12 +40,39 @@ jobs:
           -x :verification:test
           -x :verification:commonTest
           --stacktrace
+      # 根项目 build/libs 下的 jar 只是空壳（仅 MANIFEST.MF），真正产物在各子项目
+      # build/libs。上传前先校验，避免再次把 600 字节的占位 jar 当成插件产物上传。
+      - name: Verify plugin JARs
+        run: |
+          set -euo pipefail
+          found=0
+          while IFS= read -r jar; do
+            found=1
+            size=$(stat -c %s "$jar")
+            echo "==> $jar ($size bytes)"
+            if [ "$size" -lt 2048 ]; then
+              echo "::error::Suspiciously small JAR: $jar ($size bytes)"
+              exit 1
+            fi
+            classes=$(unzip -l "$jar" | grep -c '\.class$' || true)
+            if [ "$classes" -eq 0 ]; then
+              echo "::error::No class files in $jar"
+              exit 1
+            fi
+          done < <(find . -path '*/build/libs/*.jar' -type f ! -path './build/libs/*' ! -name '*-sources.jar')
+          if [ "$found" -eq 0 ]; then
+            echo "::error::No plugin JARs found"
+            exit 1
+          fi
 
       - name: Upload plugin JAR
         uses: actions/upload-artifact@v4
         with:
           name: minecraft-plugin-jar
-          path: build/libs/*.jar
+          path: |
+            **/build/libs/*.jar
+            !build/libs/*.jar
+            !**/build/libs/*-sources.jar
           if-no-files-found: error
 
   dependency-submission:
@@ -64,5 +91,9 @@ jobs:
 
       # Generates and submits a dependency graph, enabling Dependabot Alerts for all project dependencies.
       # See: https://github.com/gradle/actions/blob/main/dependency-submission/README.md
+      # 提交快照要求仓库在 Settings > Code security and analysis 中启用 Dependency graph；
+      # 未启用时 GitHub 返回 "Dependency graph is disabled"。允许该步骤失败以免阻塞整体 CI，
+      # 在仓库设置中启用后 Dependabot 告警会自动恢复。
       - name: Generate and submit dependency graph
         uses: gradle/actions/dependency-submission@af1da67850ed9a4cedd57bfd976089dd991e2582 # v4.0.0
+        continue-on-error: true
