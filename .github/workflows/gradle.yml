@@ -73,6 +73,72 @@ jobs:
           path: staged-jars/
           if-no-files-found: error
 
+      # 组装可直接丢进 Bukkit 服务器 plugins/ 的部署插件。
+      # 依据：只有 e2e-harness 带 plugin.yml(main=taboolib.platform.BukkitPlugin) 且内嵌 boot，
+      # 是唯一能被服务器加载的壳；但其 env/manifest 被构建时写死为 CI 本地仓库与 commit 版本，
+      # 运行时下载不到模块。这里改为公网已发布版本（模块齐全），并修正运行参数。
+      - name: Assemble deployable plugin
+        run: |
+          set -euo pipefail
+          DEPLOY_VERSION="6.5.0-3219778"
+          HARNESS=$(find userspace/e2e-harness/build/libs -name 'e2e-harness-*.jar' ! -name '*-sources.jar' | head -n 1)
+          if [ -z "$HARNESS" ]; then
+            echo "::error::e2e-harness jar not found"
+            exit 1
+          fi
+          rm -rf deployable && mkdir -p deployable/unpacked
+          unzip -q "$HARNESS" -d deployable/unpacked
+
+          # env.properties: 指向公网仓库，关闭调试与 dev 强制下载
+          ENV_FILE=deployable/unpacked/META-INF/taboolib/env.properties
+          sed -i \
+            -e 's#^repo-taboolib=.*#repo-taboolib=https://repo.tabooproject.org/repository/releases#' \
+            -e 's#^debug=.*#debug=false#' \
+            -e 's#^force-download-in-dev=.*#force-download-in-dev=false#' \
+            "$ENV_FILE"
+
+          # manifest.properties: 版本对齐公网已发布版，避免运行时 404
+          MANIFEST_FILE=deployable/unpacked/META-INF/taboolib/manifest.properties
+          sed -i \
+            -e "s#^version=.*#version=${DEPLOY_VERSION}#" \
+            -e 's#^plugin-id=.*#plugin-id=TabooLib#' \
+            "$MANIFEST_FILE"
+
+          # plugin.yml: 改成部署插件身份，main 保持 TabooLib 引导入口不变
+          cat > deployable/unpacked/plugin.yml <<'EOF'
+          name: TabooLib
+          version: 1.0.0
+          main: taboolib.platform.BukkitPlugin
+          api-version: '1.13'
+          author: TabooLib
+          description: TabooLib runtime framework (deployable build)
+          EOF
+
+          (cd deployable/unpacked && zip -q -r "../TabooLib-${DEPLOY_VERSION}.jar" .)
+          echo "==> deployable/TabooLib-${DEPLOY_VERSION}.jar ($(stat -c %s "deployable/TabooLib-${DEPLOY_VERSION}.jar") bytes)"
+
+          # 自检：必须含 plugin.yml、main 类、boot 层，且不再含本地仓库路径
+          JAR="deployable/TabooLib-${DEPLOY_VERSION}.jar"
+          for entry in plugin.yml taboolib/platform/BukkitPlugin.class META-INF/taboolib/manifest.properties; do
+            unzip -l "$JAR" | grep -q "$entry" || { echo "::error::Missing $entry in deployable jar"; exit 1; }
+          done
+          if unzip -p "$JAR" META-INF/taboolib/env.properties | grep -q 'repo-taboolib=file:'; then
+            echo "::error::Deployable jar still points to a local repository"
+            exit 1
+          fi
+          if unzip -p "$JAR" META-INF/taboolib/manifest.properties | grep -q 'local-dev'; then
+            echo "::error::Deployable jar still uses a local-dev version"
+            exit 1
+          fi
+          echo "Deployable plugin self-check passed"
+
+      - name: Upload deployable plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployable-plugin
+          path: deployable/*.jar
+          if-no-files-found: error
+
   dependency-submission:
     runs-on: ubuntu-22.04
     permissions:
@@ -81,10 +147,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
-          java-version: '17'
+          java-version: '21'
           distribution: 'temurin'
 
       # Generates and submits a dependency graph, enabling Dependabot Alerts for all project dependencies.
